@@ -348,7 +348,7 @@ Pages.KpiTarget = (() => {
    * 그래서 한 번 쓴 뒤 zip 안의 시트 XML만 고쳐 다시 묶는다.
    * 도중에 실패하면 원본 그대로 내려받는다 — 격자선만 남고 내용은 멀쩡하다.
    */
-  function _saveXlsxNoGrid(wb, filename) {
+  function _saveXlsxNoGrid(wb, filename, view) {
     const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
     let out = buf;
     try {
@@ -357,7 +357,14 @@ Pages.KpiTarget = (() => {
       cfb.FileIndex.forEach(f => {
         if (!/sheet\d+\.xml$/.test(f.name || '')) return;
         const xml   = dec.decode(new Uint8Array(f.content));
-        const fixed = xml.replace(/<sheetView /g, '<sheetView showGridLines="0" ');
+        let fixed = xml.replace(/<sheetView /g, '<sheetView showGridLines="0" ');
+        // view: { zoom, xSplit, ySplit } — 배율·틀 고정 (작성기가 못 넣어 여기서 같이 고친다)
+        if (view) {
+          fixed = fixed.replace(/<sheetView ([^>]*?)\/>/,
+            '<sheetView zoomScale="' + (view.zoom || 100) + '" $1><pane xSplit="' + view.xSplit + '" ySplit="' + view.ySplit +
+            '" topLeftCell="' + XLSX.utils.encode_cell({ r: view.ySplit, c: view.xSplit }) +
+            '" activePane="bottomRight" state="frozen"/></sheetView>');
+        }
         if (fixed === xml) return;
         f.content = enc.encode(fixed);
         f.size    = f.content.length;
@@ -615,6 +622,7 @@ Pages.KpiTarget = (() => {
   let _trackingUnit = 'usd'; // 'usd' | 'krw' | 'sgd'
   let _tableView    = 'ebit'; // 'ebit' | 'rev'
   const _SGD_RATE   = 1.27;  // 사업계획 기준환율: 1 USD = 1.27 SGD (고정)
+  const _KPI_MP_USD = 11500000;  // KPI 100점 기준 Material Profit 목표: 11.5 M USD
 
   // ================================================================
   // _renderTracking
@@ -1419,6 +1427,8 @@ Pages.KpiTarget = (() => {
         year: year, unitLabel: unitLabel, modeLabel: _modeLabel(mode),
         closedIdx: closedIdx, curMonIdx: curMonIdx, rows: comboData,
         tRev: tRev, tMc: tMc, tMp: tMp, tRevPlan: tRevPlan, tMpPlan: tMpPlan,
+        kpiTgt: actToDispNum(_KPI_MP_USD),                  // KPI 100점 목표 — 표시 단위 환산
+        fxNote: isEcMode ? '' : (useKrw ? '@' + _exchangeRate : useSgd ? '@' + _SGD_RATE : ''),
       };
 
       // 월별 누적 (실적 구간 + 잔여 계획을 이어서 누적)
@@ -1444,7 +1454,12 @@ Pages.KpiTarget = (() => {
         + (showCurNote
             ? '<b>' + (curMonIdx + 1) + '월</b>은 마감 전이라 전망값으로 계산하고 괄호 안에 현재 실적 표시 · ' : '')
         + '합계는 실적+잔여전망 · 연간계획은 7월 계획</span>'
-        + '<button onclick="Pages.KpiTarget.downloadCombo()" style="margin-left:auto;font-size:13px;font-family:Pretendard,sans-serif;cursor:pointer;padding:5px 14px;background:#1B4F8A;color:#fff;border:none;border-radius:4px;font-weight:600">↓ 엑셀 다운로드</button>'
+        + '<select id="kpi-combo-fmt" onchange="localStorage.setItem(\'kpi_combo_fmt\', this.value)" title="엑셀 포맷 선택" '
+        +   'style="margin-left:auto;font-size:13px;font-family:Pretendard,sans-serif;padding:4px 8px;border:1px solid #BFBFBF;border-radius:4px;background:#fff;color:#1D1D1F">'
+        +   '<option value="1"' + (localStorage.getItem('kpi_combo_fmt') === '2' ? '' : ' selected') + '>포맷1 (보고 양식)</option>'
+        +   '<option value="2"' + (localStorage.getItem('kpi_combo_fmt') === '2' ? ' selected' : '') + '>포맷2 (PL 형식)</option>'
+        + '</select>'
+        + '<button onclick="Pages.KpiTarget.downloadCombo()" style="margin-left:8px;font-size:13px;font-family:Pretendard,sans-serif;cursor:pointer;padding:5px 14px;background:#1B4F8A;color:#fff;border:none;border-radius:4px;font-weight:600">↓ 엑셀 다운로드</button>'
         + '</div>'
         + '<div style="overflow-x:auto;margin-bottom:8px;border:1px solid #999;border-radius:4px">'
         + '<table style="border-collapse:collapse;table-layout:fixed">' + comboColgroup
@@ -3175,6 +3190,8 @@ Pages.KpiTarget = (() => {
     // 합계·누적·전체 블록은 값이 아니라 수식으로 남겨 월 셀을 고치면 재계산된다.
     downloadCombo() {
       if (!_comboCache) { alert('데이터를 먼저 불러오세요.'); return; }
+      const fmtSel = document.getElementById('kpi-combo-fmt');
+      if (fmtSel && fmtSel.value === '2') { Pages.KpiTarget.downloadComboPL(); return; }
       const { unitLabel, closedIdx, curMonIdx, rows: data, tMpPlan } = _comboCache;
 
       const N    = data.length;
@@ -3381,6 +3398,177 @@ Pages.KpiTarget = (() => {
       const d0 = new Date(), p2 = n => String(n).padStart(2, '0');
       const stamp = d0.getFullYear() + p2(d0.getMonth() + 1) + p2(d0.getDate());
       _saveXlsxNoGrid(wb, stamp + '_반도체 Value Chain 협업과제 실적.xlsx');
+    },
+
+    // 표① 포맷2 — PL(손익) 형식. 'PL by Country' 양식의 서식을 따른다.
+    //   사업별 블록이 아니라 PL 라인별 블록: Revenue → Material Costs → Material Profit,
+    //   각 블록은 사업별 상세(그룹으로 접힘) + 소계(연파랑·굵게).
+    //   비용은 PL 관례대로 음수(괄호), Material Profit = Revenue + Material Costs.
+    //   아래에 MP % · 누적 · KPI(100점 = 11.5 M USD) 달성률.
+    // 열 구성 — B: 구분 / C: 사업 / D~O: 1~12월 / P: FY 합계
+    downloadComboPL() {
+      if (!_comboCache) { alert('데이터를 먼저 불러오세요.'); return; }
+      const { year, unitLabel, closedIdx, rows: data, kpiTgt, fxNote } = _comboCache;
+
+      const NC = 16, M0 = 3, SUMC = 15;
+      const CO   = c => XLSX.utils.encode_col(c);
+      const UNIT = unitLabel === 'M USD' ? 'U$M' : unitLabel === 'M SGD' ? 'S$M' : unitLabel;
+      const CUR  = unitLabel === 'M USD' ? 'USD' : unitLabel === 'M SGD' ? 'SGD' : 'KRW';
+      const MON_EN = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+      const Z  = '_(* #,##0.00_);_(* \\(#,##0.00\\);_(* "-"??_);_(@_)';   // 회계 서식: 음수 괄호 · 0은 -
+      const ZP = '0.0%;\\(0.0%\\);"-"';
+      const C  = { navy: 'FF44546A', navyLt: 'FF8497B0', sub: 'FFDEEBF7', lab: 'FFA6A6A6', val: 'FFF2F2F2',
+                   white: 'FFFFFFFF', tx: 'FF000000', cat: 'FF5B9BD5', est: 'FF808080' };
+      const LN = st => ({ style: st, color: { rgb: 'FF000000' } });
+
+      const ws = {}, merges = [], rowsMeta = [];
+      const cell = (v, o) => {
+        o = o || {};
+        const s = {
+          font:      { name: '맑은 고딕', sz: o.sz || 10, bold: !!o.bold, italic: !!o.italic, color: { rgb: o.fg || C.tx } },
+          alignment: { horizontal: o.align || 'left', vertical: 'center', indent: o.indent || 0 },
+          border:    o.border || {},
+        };
+        if (o.bg) s.fill = { patternType: 'solid', fgColor: { rgb: o.bg } };
+        if (v !== null && typeof v === 'object') {
+          const z = v.z || Z;
+          s.numFmt = z;
+          const c = { t: 'n', z: z, s: s, v: (v.v === null || v.v === undefined || isNaN(v.v)) ? 0 : v.v };
+          if (v.f) c.f = v.f;
+          return c;
+        }
+        return { t: 's', v: (v === null || v === undefined) ? '' : String(v), s: s };
+      };
+      const set  = (r, c, cl) => { ws[XLSX.utils.encode_cell({ r: r, c: c })] = cl; };
+      const fgM  = i => (i > closedIdx ? C.est : C.tx);           // 마감월 이후(목표)는 회색
+      const n0   = v => v || 0;
+      const col  = (key, sign) => i => data.reduce((s, d) => s + sign * n0(d[key][i]), 0);
+      const tot  = { rev: Array.from({ length: 12 }, (_, i) => col('rev', 1)(i)),
+                     mc:  Array.from({ length: 12 }, (_, i) => col('mc', -1)(i)),
+                     mp:  Array.from({ length: 12 }, (_, i) => col('mp', 1)(i)) };
+      const sum12  = a => a.reduce((s, v) => s + n0(v), 0);
+      const runCum = a => { let s = 0; return a.map(v => (s += n0(v))); };
+
+      // ── 제목 · 정보 블록 ──
+      let r = 1;
+      set(r, 1, cell('반도체 Value Chain 협업과제 실적', { bold: true, sz: 14 }));
+      rowsMeta[r] = { hpt: 24 };
+      r = 3;
+      const kpiUsd = (_KPI_MP_USD / 1e6).toFixed(1);
+      [['Actual/Target', closedIdx >= 11 ? 'Actual' : closedIdx < 0 ? 'Target' : 'Actual (1~' + (closedIdx + 1) + '월) + Target'],
+       ['Currency', CUR + ' (' + UNIT + ')'],
+       ['Year', String(year)],
+       ['Month', closedIdx >= 0 ? MON_EN[Math.min(closedIdx, 11)] : '-'],
+       ['KPI (100점)', 'Material Profit US$' + kpiUsd + 'M' +
+          (CUR === 'USD' ? '' : '  (= ' + kpiTgt.toFixed(2) + ' ' + UNIT + ' ' + fxNote + ')')],
+      ].forEach(kv => {
+        set(r, 1, cell(kv[0], { bg: C.lab, fg: C.white, bold: true, align: 'right', indent: 1 }));
+        set(r, 2, cell(kv[1], { bg: C.val }));
+        r++;
+      });
+
+      // ── 머리글 ──
+      r++;
+      const R_TAG = r++, R_HDR = r++;
+      for (let i = 0; i < 12; i++) {
+        const est = i > closedIdx;
+        set(R_TAG, i + M0, cell(est ? 'Target' : 'Actual', { align: 'center', italic: true, fg: C.est, sz: 9 }));
+        set(R_HDR, i + M0, cell((i + 1) + '월', { bg: est ? C.navyLt : C.navy, fg: C.white, bold: true, align: 'center',
+                                                  border: { left: LN('thin') } }));
+      }
+      set(R_TAG, SUMC, cell('(' + UNIT + ')', { align: 'right', italic: true, fg: C.est, sz: 9 }));
+      set(R_HDR, 1, cell('Financials', { bg: C.navy, fg: C.white, bold: true, align: 'center' }));
+      set(R_HDR, 2, cell('', { bg: C.navy }));
+      merges.push({ s: { r: R_HDR, c: 1 }, e: { r: R_HDR, c: 2 } });
+      set(R_HDR, SUMC, cell('FY ' + year, { bg: C.navy, fg: C.white, bold: true, align: 'center', border: { left: LN('thin') } }));
+      rowsMeta[R_HDR] = { hpt: 22 };
+
+      // ── 섹션: 사업별 상세 + 소계 ──
+      const sec = {};                                          // key → { first, sub } (엑셀 행번호)
+      const section = (key, cat, lineCell, totals, last) => {
+        const first = r + 1;
+        data.forEach((d, k) => {
+          const er = r + 1;
+          let rowSum = 0;
+          set(r, 1, cell(cat, { fg: C.cat }));
+          set(r, 2, cell(d.label));
+          for (let i = 0; i < 12; i++) {
+            const v = lineCell(d, k, i);
+            rowSum += n0(v.v);
+            set(r, i + M0, cell(v, { align: 'right', fg: fgM(i) }));
+          }
+          set(r, SUMC, cell({ f: 'SUM(D' + er + ':O' + er + ')', v: rowSum }, { align: 'right' }));
+          rowsMeta[r] = { level: 1 };
+          r++;
+        });
+        const lastEr = r;
+        const bd = last ? { top: LN('hair'), bottom: LN('medium') } : { top: LN('hair') };
+        set(r, 1, cell(cat, { bg: C.sub, bold: true, border: bd }));
+        set(r, 2, cell('', { bg: C.sub, border: bd }));
+        for (let c = M0; c <= SUMC; c++) {
+          set(r, c, cell({ f: 'SUM(' + CO(c) + first + ':' + CO(c) + lastEr + ')',
+                           v: c < SUMC ? totals[c - M0] : sum12(totals) },
+                         { bg: C.sub, bold: true, align: 'right', border: bd, fg: c < SUMC ? fgM(c - M0) : C.tx }));
+        }
+        sec[key] = { first: first, sub: r + 1 };
+        r += 2;                                                // 소계 + 빈 줄
+      };
+      section('rev', 'Revenue',        (d, k, i) => ({ v: n0(d.rev[i]) }), tot.rev);
+      section('mc',  'Material Costs', (d, k, i) => ({ v: -n0(d.mc[i]) }), tot.mc);
+      // MP = Revenue + Material Costs 수식. 원 데이터가 그 관계에서 벗어난 칸은 값 그대로 둔다.
+      section('mp',  'Material Profit', (d, k, i) => {
+        const mp = n0(d.mp[i]);
+        if (Math.abs(n0(d.rev[i]) - n0(d.mc[i]) - mp) > 0.0005) return { v: mp };
+        return { f: CO(i + M0) + (sec.rev.first + k) + '+' + CO(i + M0) + (sec.mc.first + k), v: mp };
+      }, tot.mp, true);
+
+      // ── 보조 지표 ──
+      const pct = (a, b) => (b ? a / b : 0);
+      set(r, 1, cell('Material Profit %', { italic: true }));
+      for (let c = M0; c <= SUMC; c++) {
+        const a = c < SUMC ? tot.mp[c - M0] : sum12(tot.mp), b = c < SUMC ? tot.rev[c - M0] : sum12(tot.rev);
+        set(r, c, cell({ f: 'IF(' + CO(c) + sec.rev.sub + '=0,0,' + CO(c) + sec.mp.sub + '/' + CO(c) + sec.rev.sub + ')', v: pct(a, b), z: ZP },
+                       { align: 'right', italic: true, fg: c < SUMC ? fgM(c - M0) : C.tx }));
+      }
+      r += 2;
+      const cumRow = (label, src, arr) => {
+        const er = r + 1, cum = runCum(arr);
+        set(r, 1, cell(label));
+        for (let i = 0; i < 12; i++) {
+          set(r, i + M0, cell({ f: i === 0 ? 'D' + src : CO(i + M0 - 1) + er + '+' + CO(i + M0) + src, v: cum[i] },
+                              { align: 'right', fg: fgM(i) }));
+        }
+        r++;
+        return cum;
+      };
+      cumRow('Revenue (YTD 누적)', sec.rev.sub, tot.rev);
+      const mpCum = cumRow('Material Profit (YTD 누적)', sec.mp.sub, tot.mp);
+      const cumEr = r, tEr = r + 1;
+      set(r, 1, cell('KPI Target (100점, US$' + kpiUsd + 'M' + (fxNote ? ' ' + fxNote : '') + ')'));
+      set(r, SUMC, cell({ v: kpiTgt }, { align: 'right' }));
+      r++;
+      set(r, 1, cell('KPI 달성률 (누적 MP / Target)', { bold: true }));
+      for (let i = 0; i < 12; i++) {
+        set(r, i + M0, cell({ f: 'IF($P$' + tEr + '=0,0,' + CO(i + M0) + cumEr + '/$P$' + tEr + ')', v: pct(mpCum[i], kpiTgt), z: ZP },
+                            { align: 'right', bold: true, fg: fgM(i) }));
+      }
+      set(r, SUMC, cell({ f: 'IF($P$' + tEr + '=0,0,O' + cumEr + '/$P$' + tEr + ')', v: pct(mpCum[11], kpiTgt), z: ZP },
+                        { align: 'right', bold: true }));
+      const R_END = r;
+
+      ws['!ref']    = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: R_END, c: NC - 1 } });
+      ws['!merges'] = merges;
+      ws['!cols']   = Array.from({ length: NC }, (_, c) =>
+        ({ wch: c === 0 ? 2 : c === 1 ? 30 : c === 2 ? 22 : c === SUMC ? 12 : 9.5 }));
+      ws['!rows']   = Array.from({ length: R_END + 1 }, (_, i) => Object.assign({ hpt: 16 }, rowsMeta[i] || {}));
+
+      const wb = XLSX.utils.book_new();
+      wb.Workbook = { CalcPr: { fullCalcOnLoad: true } };
+      XLSX.utils.book_append_sheet(wb, ws, 'PL Summary');
+
+      const d0 = new Date(), p2 = n => String(n).padStart(2, '0');
+      const stamp = d0.getFullYear() + p2(d0.getMonth() + 1) + p2(d0.getDate());
+      _saveXlsxNoGrid(wb, stamp + '_반도체 Value Chain 협업과제 실적_PL.xlsx', { zoom: 85, xSplit: M0, ySplit: R_HDR + 1 });
     },
     downloadTracking() {
       if (!_exportCache) { alert('데이터를 먼저 불러오세요.'); return; }
